@@ -44,8 +44,8 @@ pub trait Suite {
     /// the same as `Enc`
     type Dec;
 
-    /// Optional shared information fed into the KDF as the `info` argument
-    /// (SEC 1 v2.0 §5.1.3 step 5). Defined per ciphersuite.
+    /// Optional shared information (SEC 1 v2.0 §5.1.3 step 5), fed into the
+    /// KDF as the HKDF salt. Defined per ciphersuite.
     ///
     /// Returns `None` for existing ciphersuites to preserve
     /// backward-compatibility. Future ciphersuites (e.g. hybrid PQC) may
@@ -346,36 +346,13 @@ impl<S: Suite> PrivateKey<S> {
     }
 }
 
-/// Plaintext or ciphertext with optional associated data (SharedInfo2).
-///
-/// Mirrors the `aead::Payload` pattern: callers that do not need associated
-/// data can pass `&[u8]` directly via the `From` impl; callers that do need it
-/// construct a `Payload` explicitly.
-///
-/// `aad` maps to `SharedInfo2` from SEC 1 §5.1.3 step 8: it is concatenated
-/// into the MAC together with a two-byte big-endian length suffix, ensuring
-/// the MAC commits to both the ciphertext and the application-provided context.
-/// When `aad` is empty the MAC output is identical to the current
-/// implementation, preserving backward-compatibility.
-pub struct Payload<'msg, 'aad> {
-    /// The message to encrypt or decrypt
-    pub msg: &'msg [u8],
-    /// Associated data (SharedInfo2) bound into the MAC
-    pub aad: &'aad [u8],
-}
-
-impl<'msg> From<&'msg [u8]> for Payload<'msg, 'static> {
-    fn from(msg: &'msg [u8]) -> Self {
-        Payload { msg, aad: b"" }
-    }
-}
-
 fn ecies_kem<E: Curve>(
     q: generic_ec::NonZero<generic_ec::Point<E>>,
     k: &generic_ec::NonZero<generic_ec::SecretScalar<E>>,
     cipher_key: &mut [u8],
     mac_key: &mut [u8],
     shared_info1: Option<&[u8]>,
+    with_aad: bool,
 ) -> Result<(), hkdf::InvalidLength> {
     // Step 3 in encryption, step 4 in decruption: Use ECDH without small
     // cofactor, as in generic-ec all scalars are guaranteed to be in the prime
@@ -387,15 +364,39 @@ fn ecies_kem<E: Curve>(
     let z_bs = z.to_bytes(true);
 
     // 5-6 in enc, 6-7 in dec: use KDF to produce keys for encryption and mac.
-    // SharedInfo1 is fed as the `info` argument per SEC 1 §5.1.3 step 5.
+    // SharedInfo1 is fed as the HKDF salt (SEC 1 §5.1.3 step 5).
     let kdf = hkdf::Hkdf::<sha2::Sha256>::new(shared_info1, z_bs.as_nonsecret_bytes());
     let mut all_bytes = vec![0u8; cipher_key.len() + mac_key.len()];
 
-    kdf.expand(b"generic-ecies cipher and mac", &mut all_bytes)?;
+    // Messages with associated data use their own label, so a tag made with
+    // associated data can never verify without it, or the other way around.
+    // Messages without associated data keep the original label and decrypt
+    // as before.
+    let label: &[u8] = if with_aad {
+        b"generic-ecies cipher and mac with associated data"
+    } else {
+        b"generic-ecies cipher and mac"
+    };
+    kdf.expand(label, &mut all_bytes)?;
     let mid = cipher_key.len();
     cipher_key.copy_from_slice(&all_bytes[..mid]);
     mac_key.copy_from_slice(&all_bytes[mid..]);
     Ok(())
+}
+
+/// Step 8: feed the MAC with the ciphertext and, when present, SharedInfo2
+/// followed by its length as 8 bytes big-endian. Parsing from the end, the
+/// length tells where the ciphertext stops, so bytes cannot be moved between
+/// the ciphertext and the associated data. Without associated data the input
+/// is the ciphertext alone, as before.
+fn mac_input<M: digest::Mac>(mac: M, ciphertext: &[u8], aad: &[u8]) -> M {
+    let mac = mac.chain_update(ciphertext);
+    if aad.is_empty() {
+        mac
+    } else {
+        let aad_len = u64::try_from(aad.len()).unwrap_or(u64::MAX);
+        mac.chain_update(aad).chain_update(aad_len.to_be_bytes())
+    }
 }
 
 fn stream_encrypt_in_place<'m, S, R>(
@@ -419,8 +420,15 @@ where
     // Steps 3-6 encapsulated in KEM
     let mut cipher_key = cipher::Key::<S::Enc>::default();
     let mut mac_key = cipher::Key::<S::Mac>::default();
-    ecies_kem(*q, &k, &mut cipher_key, &mut mac_key, S::shared_info1())
-        .map_err(EncError::Kdf)?;
+    ecies_kem(
+        *q,
+        &k,
+        &mut cipher_key,
+        &mut mac_key,
+        S::shared_info1(),
+        !aad.is_empty(),
+    )
+    .map_err(EncError::Kdf)?;
 
     // Use zero IV since the key never repeats
     let cipher_iv = cipher::Iv::<S::Enc>::default();
@@ -430,19 +438,8 @@ where
     // 7. Encrypt message
     cipher::StreamCipher::try_apply_keystream(&mut cipher, m).map_err(EncError::StreamEnd)?;
 
-    // 8. MAC-tag the message with SharedInfo2 (aad) and its length suffix
-    // per SEC 1 §5.1.3 step 8. When aad is empty, SharedInfo2 is omitted
-    // to preserve wire-format compatibility with ciphertexts produced
-    // before SharedInfo support was added.
-    let d = {
-        let mac = mac.chain_update(&*m);
-        if !aad.is_empty() {
-            let aad_len = (aad.len() as u16).to_be_bytes();
-            mac.chain_update(aad).chain_update(aad_len).finalize().into_bytes()
-        } else {
-            mac.finalize().into_bytes()
-        }
-    };
+    // 8. MAC-tag the message, with SharedInfo2 if present
+    let d = mac_input(mac, &*m, aad).finalize().into_bytes();
 
     // 9. Output as structured message. Byte conversion is done separately
     Ok(EncryptedMessage {
@@ -473,8 +470,15 @@ where
     // Steps 3-6 encapsulated in KEM
     let mut cipher_key = cipher::Key::<S::Enc>::default();
     let mut mac_key = cipher::Key::<S::Mac>::default();
-    ecies_kem(*q, &k, &mut cipher_key, &mut mac_key, S::shared_info1())
-        .map_err(EncError::Kdf)?;
+    ecies_kem(
+        *q,
+        &k,
+        &mut cipher_key,
+        &mut mac_key,
+        S::shared_info1(),
+        !aad.is_empty(),
+    )
+    .map_err(EncError::Kdf)?;
 
     // Use zero IV since the key never repeats
     let cipher_iv = cipher::Iv::<S::Enc>::default();
@@ -487,18 +491,8 @@ where
     )
     .map_err(EncError::PadError)?;
 
-    // 8. MAC-tag the message with SharedInfo2 (aad) and its length suffix
-    // When aad is empty, SharedInfo2 is omitted to preserve wire-format
-    // compatibility with ciphertexts produced before SharedInfo support.
-    let d = {
-        let mac = mac.chain_update(&*m);
-        if !aad.is_empty() {
-            let aad_len = (aad.len() as u16).to_be_bytes();
-            mac.chain_update(aad).chain_update(aad_len).finalize().into_bytes()
-        } else {
-            mac.finalize().into_bytes()
-        }
-    };
+    // 8. MAC-tag the message, with SharedInfo2 if present
+    let d = mac_input(mac, &*m, aad).finalize().into_bytes();
 
     // 9. Output as structured message. Byte conversion is done separately
     Ok(EncryptedMessage {
@@ -530,27 +524,25 @@ where
     // Steps 4-7 encapsulated in KEM
     let mut cipher_key = cipher::Key::<S::Dec>::default();
     let mut mac_key = cipher::Key::<S::Mac>::default();
-    ecies_kem(r, d, &mut cipher_key, &mut mac_key, S::shared_info1())
-        .map_err(DecError::Kdf)?;
+    ecies_kem(
+        r,
+        d,
+        &mut cipher_key,
+        &mut mac_key,
+        S::shared_info1(),
+        !aad.is_empty(),
+    )
+    .map_err(DecError::Kdf)?;
 
     // Use zero IV since the key never repeats
     let cipher_iv = cipher::Iv::<S::Dec>::default();
     let mut cipher: S::Dec = cipher::KeyIvInit::new(&cipher_key, &cipher_iv);
     let mac: S::Mac = digest::Mac::new(&mac_key);
 
-    // 8. Verify MAC with SharedInfo2 (aad) and its length suffix
-    if !aad.is_empty() {
-        let aad_len = (aad.len() as u16).to_be_bytes();
-        mac.chain_update(&*m)
-            .chain_update(aad)
-            .chain_update(aad_len)
-            .verify(&tag)
-            .map_err(DecError::MacInvalid)?;
-    } else {
-        mac.chain_update(&*m)
-            .verify(&tag)
-            .map_err(DecError::MacInvalid)?;
-    }
+    // 8. Verify MAC, with SharedInfo2 if present
+    mac_input(mac, &*m, aad)
+        .verify(&tag)
+        .map_err(DecError::MacInvalid)?;
 
     // 9. Decrypt message
     cipher::StreamCipher::try_apply_keystream(&mut cipher, m).map_err(DecError::StreamEnd)?;
@@ -581,27 +573,25 @@ where
     // Steps 4-7 encapsulated in KEM
     let mut cipher_key = cipher::Key::<S::Dec>::default();
     let mut mac_key = cipher::Key::<S::Mac>::default();
-    ecies_kem(r, d, &mut cipher_key, &mut mac_key, S::shared_info1())
-        .map_err(DecError::Kdf)?;
+    ecies_kem(
+        r,
+        d,
+        &mut cipher_key,
+        &mut mac_key,
+        S::shared_info1(),
+        !aad.is_empty(),
+    )
+    .map_err(DecError::Kdf)?;
 
     // Use zero IV since the key never repeats
     let cipher_iv = cipher::Iv::<S::Dec>::default();
     let cipher: S::Dec = cipher::KeyIvInit::new(&cipher_key, &cipher_iv);
     let mac: S::Mac = digest::Mac::new(&mac_key);
 
-    // 8. Verify MAC with SharedInfo2 (aad) and its length suffix
-    if !aad.is_empty() {
-        let aad_len = (aad.len() as u16).to_be_bytes();
-        mac.chain_update(&*m)
-            .chain_update(aad)
-            .chain_update(aad_len)
-            .verify(&tag)
-            .map_err(DecError::MacInvalid)?;
-    } else {
-        mac.chain_update(&*m)
-            .verify(&tag)
-            .map_err(DecError::MacInvalid)?;
-    }
+    // 8. Verify MAC, with SharedInfo2 if present
+    mac_input(mac, &*m, aad)
+        .verify(&tag)
+        .map_err(DecError::MacInvalid)?;
 
     // 9. Decrypt message
     let s = cipher::BlockDecryptMut::decrypt_padded_mut::<cipher::block_padding::Pkcs7>(cipher, m)
